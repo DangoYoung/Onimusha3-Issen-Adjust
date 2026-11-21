@@ -30,6 +30,8 @@ namespace
     constexpr BYTE SelectorThunk[] = {0xe9, 0x09, 0x19, 0x41, 0};
     constexpr std::uintptr_t InputSelectCallSite = 0x0081a6b4;
     constexpr BYTE OriginalInputSelectCall[] = {0xe8, 0x69, 0xce, 0xbe, 0xff};
+    constexpr std::uintptr_t PlayerInputSampleSite = 0x005dcb0a;
+    constexpr BYTE OriginalPlayerInputSample[] = {0x8b, 0x4e, 0x28, 0x3b, 0xcb};
     constexpr std::uintptr_t BindTargetCallSite = 0x0081a6c3;
     constexpr BYTE OriginalBindTargetCall[] = {0xe8, 0xfc, 0xc7, 0xbe, 0xff};
     constexpr std::uintptr_t NativeBindTarget = 0x00406ec4;
@@ -54,6 +56,12 @@ namespace
     constexpr std::uintptr_t EnemyListHead = 0x04239810;
     constexpr std::uintptr_t Difficulty = 0x03cb47c4;
     constexpr std::uintptr_t IssenWindowSite = 0x00818e89;
+    constexpr std::uintptr_t ActorDistance = 0x0040a5f6;
+    constexpr BYTE ActorDistanceThunk[] = {0xe9, 0xc5, 0x0e, 0x42, 0x00};
+    constexpr std::uintptr_t CommonIssenEvaluator = 0x00402c98;
+    constexpr std::uintptr_t CommonIssenEvaluatorBody = 0x005923c0;
+    constexpr BYTE CommonIssenThunk[] = {0xe9, 0x23, 0xf7, 0x18, 0x00};
+    constexpr BYTE CommonIssenEntry[] = {0x51, 0xf7, 0x05, 0x0c, 0xa1, 0x18, 0x04, 0, 0x10, 0, 0, 0x56};
     constexpr std::uintptr_t BlendedMotionVtable = 0x0091ccf8;
     constexpr std::uintptr_t EnemyListCursor = 0x042398f0;
     constexpr std::uintptr_t SkipFrame = 0x031b9bfe;
@@ -91,7 +99,6 @@ namespace
         float missWidth = 1.2f;
         float missHalo = 0.65f;
         float labelPixelSize = 1.8f;
-        D3DCOLOR rejectedColor = 0xffffffff;
         D3DCOLOR earlyColor = 0xff78e7fa;
         D3DCOLOR lateColor = 0xffff967b;
         D3DCOLOR missHaloColor = 0xd812191f;
@@ -143,19 +150,22 @@ namespace
         return player;
     }
 
-    const BYTE* GetIssenTarget(BYTE* player)
+    const BYTE* QueryIssenTarget(BYTE* player)
     {
-        if ((Field<DWORD>(player, 0x4444) & 0x40000) || (Field<DWORD>(player, 0x22f4) & 0x40000))
-            return nullptr;
-
-        // This is the selector used by the attack and the orange haori. Its
-        // internal evaluator automatically runs IssenWindow when present.
+        // Its evaluator also runs IssenWindow when that plugin is present.
         auto& cursor = *reinterpret_cast<void**>(At(EnemyListCursor));
         const auto savedCursor = cursor;
         BYTE result = 0xfe;
         auto* enemy = reinterpret_cast<SelectIssen>(At(IssenSelector))(player, &result);
         cursor = savedCursor;
         return result != 0xfe ? enemy : nullptr;
+    }
+
+    const BYTE* GetIssenTarget(BYTE* player)
+    {
+        if ((Field<DWORD>(player, 0x4444) & 0x40000) || (Field<DWORD>(player, 0x22f4) & 0x40000))
+            return nullptr;
+        return QueryIssenTarget(player);
     }
 
     template<std::size_t N>
@@ -268,7 +278,6 @@ namespace
         ini.Color(L"NearMiss", L"LabelBackground", config.labelBackground);
 
         ReadRingColors(ini, L"DirectColors", config.directColors);
-        ini.Color(L"DirectColors", L"RejectedLine", config.rejectedColor);
 
         ReadRingColors(ini, L"ChainColors", config.chainColors);
         return config;
@@ -530,22 +539,28 @@ namespace
 
     constexpr unsigned CircleSteps = 72;
     constexpr unsigned StrokeLayers = 6;
-    constexpr unsigned DashPeriod = 6;
-    constexpr unsigned VisibleDashSteps = 4;
+
     constexpr float FullTurn = 6.28318530718f;
 
     struct UnitPoint { float x, y; };
     std::array<UnitPoint, CircleSteps> circle;
 
-    template<bool Dashed>
+    template<unsigned Period, unsigned Pattern>
     constexpr auto MakeStrokeIndices()
     {
-        constexpr unsigned steps = Dashed ? CircleSteps / DashPeriod * VisibleDashSteps : CircleSteps;
+        static_assert(CircleSteps % Period == 0 && Pattern < (1u << Period));
+        constexpr unsigned steps = []
+        {
+            unsigned total = 0;
+            for (unsigned step = 0; step < Period; ++step)
+                total += (Pattern >> step) & 1u;
+            return total * (CircleSteps / Period);
+        }();
         std::array<WORD, steps * (StrokeLayers - 1) * 6> indices{};
         unsigned index = 0;
         for (unsigned step = 0; step < CircleSteps; ++step)
         {
-            if (Dashed && step % DashPeriod >= VisibleDashSteps)
+            if (!(Pattern & (1u << (step % Period))))
                 continue;
             const unsigned next = (step + 1) % CircleSteps;
             for (unsigned layer = 0; layer + 1 < StrokeLayers; ++layer)
@@ -563,8 +578,29 @@ namespace
         return indices;
     }
 
-    constexpr auto StrokeIndices = MakeStrokeIndices<false>();
-    constexpr auto DashedStrokeIndices = MakeStrokeIndices<true>();
+    enum class Stroke : std::uint8_t { Solid, ShortDash, DashDot, LongDash, Dotted };
+
+    constexpr auto SolidIndices = MakeStrokeIndices<1, 0x1>();
+    constexpr auto ShortDashIndices = MakeStrokeIndices<6, 0xf>();
+    // The short stroke in each quadrant straddles its diagonal.
+    constexpr auto DashDotIndices = MakeStrokeIndices<18, 0x3f33f>();
+    // Leave two segments on either side of each cardinal axis.
+    constexpr auto LongDashIndices = MakeStrokeIndices<18, 0xfffc>();
+    constexpr auto DottedIndices = MakeStrokeIndices<6, 0x3>();
+
+    struct StrokeMesh
+    {
+        const WORD* indices;
+        UINT triangles;
+    };
+
+    constexpr StrokeMesh StrokeMeshes[] = {
+        {SolidIndices.data(), SolidIndices.size() / 3},
+        {ShortDashIndices.data(), ShortDashIndices.size() / 3},
+        {DashDotIndices.data(), DashDotIndices.size() / 3},
+        {LongDashIndices.data(), LongDashIndices.size() / 3},
+        {DottedIndices.data(), DottedIndices.size() / 3},
+    };
 
     float RadiusAtFrame(const RingGeometry& geometry, unsigned windowEnd, float frame)
     {
@@ -585,7 +621,7 @@ namespace
 
     void DrawRingMesh(IDirect3DDevice9* device, float x, float y,
                       const float (&radii)[StrokeLayers], const D3DCOLOR (&colors)[StrokeLayers],
-                      bool dashed = false)
+                      Stroke stroke = Stroke::Solid)
     {
         std::array<Vertex, CircleSteps * StrokeLayers> vertices;
         for (unsigned step = 0; step < CircleSteps; ++step)
@@ -600,15 +636,14 @@ namespace
                 };
             }
         }
-        const auto* indices = dashed ? DashedStrokeIndices.data() : StrokeIndices.data();
-        const auto count = dashed ? DashedStrokeIndices.size() : StrokeIndices.size();
+        const auto& mesh = StrokeMeshes[static_cast<unsigned>(stroke)];
         device->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, static_cast<UINT>(vertices.size()),
-                                       static_cast<UINT>(count / 3), indices, D3DFMT_INDEX16,
+                                       mesh.triangles, mesh.indices, D3DFMT_INDEX16,
                                        vertices.data(), sizeof(Vertex));
     }
 
     void DrawRing(IDirect3DDevice9* device, float x, float y, float radius,
-                  float width, float halo, D3DCOLOR lineColor, D3DCOLOR haloColor, bool dashed = false)
+                  float width, float halo, D3DCOLOR lineColor, D3DCOLOR haloColor, Stroke stroke = Stroke::Solid)
     {
         if (radius <= 0.0f)
             return;
@@ -620,10 +655,29 @@ namespace
                                std::max(0.0f, inner - halo - 1.0f)};
         const auto transparent = haloColor & 0x00ffffff;
         const D3DCOLOR colors[] = {transparent, haloColor, lineColor, lineColor, haloColor, transparent};
-        DrawRingMesh(device, x, y, radii, colors, dashed);
+        DrawRingMesh(device, x, y, radii, colors, stroke);
     }
 
-    enum class RingStyle : std::uint8_t { Issen, Chain, IssenRejected };
+    enum class RingStyle : std::uint8_t { Issen, Chain, TargetFiltered, BindingFailed, SelectionSkipped, Unconfirmed };
+
+    Stroke StrokeFor(RingStyle style)
+    {
+        switch (style)
+        {
+        case RingStyle::Issen: return Stroke::Solid;
+        case RingStyle::Chain: return Stroke::ShortDash;
+        case RingStyle::TargetFiltered: return Stroke::LongDash;
+        case RingStyle::BindingFailed: return Stroke::DashDot;
+        case RingStyle::SelectionSkipped: return Stroke::ShortDash;
+        case RingStyle::Unconfirmed: return Stroke::Dotted;
+        }
+        return Stroke::Solid;
+    }
+
+    D3DCOLOR ScaleAlpha(D3DCOLOR color, unsigned percent)
+    {
+        return (color & 0x00ffffff) | (((color >> 24) * percent + 50) / 100 << 24);
+    }
 
     void DrawWindowBand(IDirect3DDevice9* device, float x, float y, float outer, float inner,
                         float scale, const RingColors& palette)
@@ -718,11 +772,10 @@ namespace
             const float radius = RadiusAtFrame(geometry, timing.window.end, timing.frame);
             const float limit = settings.maxRadius ? static_cast<float>(settings.maxRadius)
                                                    : std::numeric_limits<float>::infinity();
-            const bool rejected = style == RingStyle::IssenRejected;
-            const bool dashed = offset || rejected;
+            const bool diagnostic = offset || (style != RingStyle::Issen && style != RingStyle::Chain);
 
             // Delay the live cue so it always appears while moving inward.
-            if (!dashed && (radius <= 0.0f || (radius > limit && timing.frame < static_cast<float>(timing.window.begin))))
+            if (!diagnostic && (radius <= 0.0f || (radius > limit && timing.frame < static_cast<float>(timing.window.begin))))
                 return;
             if (!state && !Begin())
                 return;
@@ -732,18 +785,24 @@ namespace
             const float radiusScale = std::max(0.5f, height / 900.0f);
             const float screenRadius = std::min(radius, limit) * radiusScale;
             const auto& colors = style == RingStyle::Chain ? settings.chainColors : settings.directColors;
-            const auto& palette = colors[accepted && !rejected];
+            const auto& palette = colors[accepted && !diagnostic];
             if (timing.window)
             {
                 const float outer = RadiusAtFrame(geometry, timing.window.end, static_cast<float>(timing.window.begin));
                 DrawWindowBand(device, x, y, std::min(outer, limit) * radiusScale, geometry.innerRadius * radiusScale,
                                scale, palette);
             }
-            if (dashed)
+            if (diagnostic)
             {
-                const auto color = rejected ? settings.rejectedColor : offset < 0 ? settings.earlyColor : settings.lateColor;
-                const float dashedRadius = std::min(std::max(settings.missRadius * scale, screenRadius), limit * radiusScale);
-                DrawDashed(x, y, viewport, dashedRadius, scale, offset, color);
+                const auto color = offset < 0 ? settings.earlyColor : offset > 0 ? settings.lateColor : colors[1].line;
+                const auto stroke = StrokeFor(style);
+                const unsigned opacity = style == RingStyle::SelectionSkipped ? 65
+                                       : style == RingStyle::Unconfirmed ? 50 : 100;
+                const float markerRadius = std::min(std::max(settings.missRadius * scale, screenRadius), limit * radiusScale);
+                DrawRing(device, x, y, markerRadius, settings.missWidth * scale, settings.missHalo * scale,
+                         ScaleAlpha(color, opacity), ScaleAlpha(settings.missHaloColor, opacity), stroke);
+                if (offset)
+                    DrawOffsetLabel(x, y, viewport, markerRadius, scale, offset, color);
             }
             else
                 DrawRing(device, x, y, screenRadius, settings.ringWidth * scale, settings.ringHalo * scale,
@@ -751,14 +810,9 @@ namespace
         }
 
     private:
-        void DrawDashed(float x, float y, const D3DVIEWPORT9& viewport, float radius, float scale,
-                        int offset, D3DCOLOR color)
+        void DrawOffsetLabel(float x, float y, const D3DVIEWPORT9& viewport, float radius, float scale,
+                             int offset, D3DCOLOR color)
         {
-            DrawRing(device, x, y, radius, settings.missWidth * scale, settings.missHalo * scale,
-                     color, settings.missHaloColor, true);
-            if (!offset)
-                return;
-
             const float pixel = std::max(1.25f, settings.labelPixelSize * scale);
             const float left = static_cast<float>(viewport.X);
             const float top = static_cast<float>(viewport.Y);
@@ -845,8 +899,23 @@ namespace
         bool seen;
     };
 
+    constexpr unsigned PressedCommands = 0x4454;
+    constexpr DWORD AttackPressed = 0x2000;
+
+    struct DirectPress
+    {
+        const BYTE* enemy;
+        const std::uint32_t* frames;
+        unsigned frame;
+        FrozenCue cue;
+        bool followingTick;
+    };
+
     std::vector<FrozenCue> frozenCues;
     FrozenCue selectedInput;
+    bool observesInputSelection;
+    bool canProbeCommonEvaluator;
+    DirectPress pendingDirectPress;
     std::vector<EnemyRound> enemyRounds;
     unsigned nextRound;
 
@@ -881,20 +950,21 @@ namespace
     void StoreFrozenCue(const FrozenCue& cue)
     {
         auto* previous = FindFrozenCue(cue.round, cue.timing.window);
-        if (previous && previous->offset == 0 && previous->style != RingStyle::IssenRejected &&
-            cue.style != RingStyle::IssenRejected)
-            return;
-
-        if (previous)
+        if (!previous)
         {
-            // A rejected input gets its own press position. Subsequent
-            // timing results keep the position of the existing window cue.
-            const auto anchor = cue.style == RingStyle::IssenRejected ? cue.anchor : previous->anchor;
+            frozenCues.push_back(cue);
+            return;
+        }
+        if (cue.style == RingStyle::Chain)
+        {
+            if (previous->offset == 0)
+                return;
+            const auto anchor = previous->anchor;
             *previous = cue;
             previous->anchor = anchor;
         }
         else
-            frozenCues.push_back(cue);
+            *previous = cue;
     }
 
     void FreezeCue(unsigned round, const WorldPoint& anchor, const RingTiming& timing, int offset, RingStyle style)
@@ -915,11 +985,6 @@ namespace
         return round->id;
     }
 
-    void FreezeEnemyCue(const EnemyNode* node, const MotionFrames& frames, const RingTiming& timing, int offset)
-    {
-        FreezeCue(TrackEnemyInput(node, frames), ActorAnchor(node->actor), timing, offset, RingStyle::Issen);
-    }
-
     const EnemyNode* FindTargetNode(const BYTE* enemy)
     {
         for (auto* node = EnemyList(); node; node = node->next)
@@ -930,125 +995,211 @@ namespace
         return nullptr;
     }
 
-    bool HasIssenHitTarget(const BYTE* enemy)
+    void PublishDirectPress()
     {
-        // After selection the input dispatcher requires an active target
-        // and a hit region with one of these flags before it can commit.
-        if (!enemy || enemy[8] != 1 || !enemy[0xef] || !(enemy[0x0a] & 4) ||
-            Field<int>(enemy, 0x21e8) <= 0)
-            return false;
+        if (pendingDirectPress.enemy)
+        {
+            const bool bindingFailed = pendingDirectPress.cue.style == RingStyle::BindingFailed;
+            if (bindingFailed ? settings.directRejected : settings.directMiss)
+                StoreFrozenCue(pendingDirectPress.cue);
+        }
+        pendingDirectPress = {};
+    }
 
-        const unsigned count = Field<BYTE>(enemy, 0x108);
+    void CaptureDirectPress(const BYTE* player)
+    {
+        const unsigned level = *At(Difficulty);
+        if (level >= ARRAYSIZE(DifficultyMasks))
+            return;
+
+        const auto mask = DifficultyMasks[level];
+        const auto minimum = EffectiveMinimumFrames();
+        const auto* locked = (Field<DWORD>(player, 0x22f0) & 1) ? Field<const BYTE*>(player, 0x2254) : nullptr;
+        const auto& playerPosition = Field<WorldPoint>(player, 0x90);
+        using Distance = float (__fastcall *)(const WorldPoint*, const WorldPoint*);
+        const auto distanceBetween = reinterpret_cast<Distance>(At(ActorDistance));
+        const EnemyNode* closest = nullptr;
+        MotionFrames closestFrames{};
+        RingTiming closestTiming{};
+        int closestOffset = 0;
+        float closestDistance = std::numeric_limits<float>::infinity();
+
+        for (auto* node = EnemyList(); node; node = node->next)
+        {
+            const auto* enemy = node->actor;
+            MotionFrames frames{};
+            RingTiming timing{};
+            int offset = 0;
+            if (!enemy || Field<int>(enemy, 0x21e8) <= 0 || !ReadMotion(enemy, frames) ||
+                !CalculateTiming(frames, mask, minimum, timing, &offset) ||
+                std::abs(offset) > settings.missFrames)
+                continue;
+
+            const float distance = distanceBetween(&playerPosition, &Field<WorldPoint>(enemy, 0x90));
+            if (!std::isfinite(distance) || (enemy != locked && distance >= closestDistance))
+                continue;
+
+            closest = node;
+            closestFrames = frames;
+            closestTiming = timing;
+            closestOffset = offset;
+            closestDistance = distance;
+            if (enemy == locked)
+                break;
+        }
+        if (!closest)
+            return;
+
+        const auto round = TrackEnemyInput(closest, closestFrames);
+        const auto style = observesInputSelection ? RingStyle::SelectionSkipped : RingStyle::Unconfirmed;
+        pendingDirectPress = {closest->actor, closestFrames.flags, closestFrames.current,
+            {ActorAnchor(closest->actor), closestTiming, GetTickCount64() + settings.inputHoldMs,
+             round, static_cast<std::int8_t>(closestOffset), style}, false};
+    }
+
+    void __fastcall UpdateDirectPress(BYTE* player)
+    {
+        if (player != GetActivePlayer())
+            return;
+
+        const bool pressed = (Field<DWORD>(player, PressedCommands) & AttackPressed) != 0;
+        // Starting the attack can defer selection until the next actor tick.
+        // A newer press always takes ownership of any new selection.
+        if (pressed || pendingDirectPress.followingTick)
+            PublishDirectPress();
+        if (pressed)
+            CaptureDirectPress(player);
+        else if (pendingDirectPress.enemy)
+            pendingDirectPress.followingTick = true;
+    }
+
+    // Both native input branches join here, after they write or clear the
+    // pressed commands and before the player's state update can consume them.
+    // Replay the overwritten mov/cmp for the game's following conditional jump.
+    void __declspec(naked) SamplePlayerInputWithCue()
+    {
+        __asm
+        {
+            push eax
+            push edx
+            mov ecx, esi
+            call UpdateDirectPress
+            pop edx
+            pop eax
+            mov ecx, dword ptr [esi + 28h]
+            cmp ecx, ebx
+            ret
+        }
+    }
+
+    bool HasBindableIssenRegion(const BYTE* enemy)
+    {
+        // The selector already found the actor on the native enemy list.
+        // Check the target state and the hit-region bits used by bind/commit.
+        if (enemy[8] != 1 || !enemy[0xef])
+            return false;
+        const unsigned count = enemy[0x108];
         for (unsigned index = 0; index < count; ++index)
         {
-            const auto* region = Field<const BYTE*>(enemy, 0x110 + 4 * index);
+            const auto* region = Field<const BYTE*>(enemy, 0x110 + index * sizeof(void*));
             if (region && (Field<DWORD>(region, 4) & 0xf0000000))
                 return true;
         }
         return false;
     }
 
-    void RecordNearMiss(BYTE* player)
+    RingStyle DiagnoseSelection(BYTE* player, const DirectPress& press)
     {
+        const auto* enemy = press.enemy;
+        MotionFrames current{};
+        if (!canProbeCommonEvaluator || !FindTargetNode(enemy) || !ReadMotion(enemy, current) ||
+            current.flags != press.frames || current.current < press.frame)
+            return RingStyle::Unconfirmed;
+
+        const auto* evaluator = Field<const BYTE*>(enemy, 0x228c);
+        if (evaluator != At(CommonIssenEvaluator) && evaluator != At(CommonIssenEvaluatorBody))
+            return RingStyle::Unconfirmed;
+
         const unsigned level = *At(Difficulty);
-        if (level >= ARRAYSIZE(DifficultyMasks) || player != GetActivePlayer() ||
-            (Field<DWORD>(player, 0x22f4) & 0x40000))
-            return;
+        if (level >= ARRAYSIZE(DifficultyMasks))
+            return RingStyle::Unconfirmed;
 
         const auto mask = DifficultyMasks[level];
-        const auto minimum = EffectiveMinimumFrames();
-        struct Candidate
-        {
-            const EnemyNode* node;
-            std::uint32_t* activeFlags;
-            MotionFrames frames;
-            RingTiming timing;
-            int offset;
-        };
-        std::array<Candidate, 32> candidates;
-        unsigned count = 0;
+        auto& flags = *reinterpret_cast<std::uint32_t*>(Field<BYTE*>(enemy, 0x30) + 0xb4);
+        const auto original = flags;
+        if (original & mask)
+            return RingStyle::TargetFiltered; // The real selector already checked an open timing bit.
 
-        for (auto* node = EnemyList(); node && count < candidates.size(); node = node->next)
-        {
-            const auto* enemy = node->actor;
-            MotionFrames frames{};
-            RingTiming timing{};
-            int offset = 0;
-            if (!HasIssenHitTarget(enemy) || !ReadMotion(enemy, frames) ||
-                !CalculateTiming(frames, mask, minimum, timing, &offset) ||
-                !offset || std::abs(offset) > settings.missFrames)
-                continue;
-
-            auto* motion = Field<BYTE*>(enemy, 0x30);
-            auto* activeFlags = reinterpret_cast<std::uint32_t*>(motion + 0xb4);
-            if (!(*activeFlags & mask))
-                candidates[count++] = {node, activeFlags, frames, timing, offset};
-        }
-
-        if (!count)
-            return;
-
-        // The actual input has already failed. For this separate query only,
-        // give near-window candidates the timing bit so the original selector
-        // can apply the game's distance, facing, lock-on and enemy checks.
-        // The temporary bit is always removed before returning the real result.
-        for (unsigned index = 0; index < count; ++index)
-            *candidates[index].activeFlags |= mask;
-        const auto* candidate = GetIssenTarget(player);
-        for (unsigned index = 0; index < count; ++index)
-            *candidates[index].activeFlags &= ~mask;
-
-        for (unsigned index = 0; index < count; ++index)
-        {
-            const auto& entry = candidates[index];
-            if (entry.node->actor == candidate)
-            {
-                FreezeEnemyCue(entry.node, entry.frames, entry.timing, entry.offset);
-                return;
-            }
-        }
+        // The original input already failed. Only this query gets the timing
+        // bit. Restore it and keep the original selector's return unchanged.
+        flags = original | mask;
+        const auto* selected = QueryIssenTarget(player);
+        flags = original;
+        if (selected != enemy)
+            return RingStyle::TargetFiltered;
+        return HasBindableIssenRegion(enemy) ? RingStyle::Issen : RingStyle::BindingFailed;
     }
 
     BYTE* __fastcall SelectFromInput(BYTE* player, BYTE* result)
     {
         auto* target = reinterpret_cast<SelectIssen>(At(IssenSelector))(player, result);
-        if (!target && settings.directMiss && settings.missFrames)
-            RecordNearMiss(player);
+        if (player == GetActivePlayer() && pendingDirectPress.enemy)
+        {
+            // An actual selection will run bind/commit with its own result.
+            pendingDirectPress.cue.style = target || !settings.directMiss
+                ? RingStyle::Unconfirmed : DiagnoseSelection(player, pendingDirectPress);
+            if (!target)
+                PublishDirectPress();
+        }
         return target;
     }
 
     void CaptureSelectedInput(const BYTE* enemy)
     {
+        if (pendingDirectPress.enemy == enemy)
+        {
+            selectedInput = pendingDirectPress.cue;
+            return;
+        }
+
+        const auto* node = FindTargetNode(enemy);
         const unsigned level = *At(Difficulty);
         MotionFrames frames{};
         RingTiming timing{};
-        if (level < ARRAYSIZE(DifficultyMasks) && Field<int>(enemy, 0x21e8) > 0 && ReadMotion(enemy, frames))
-            CalculateTiming(frames, DifficultyMasks[level], EffectiveMinimumFrames(), timing);
+        int offset = 0;
+        if (!node || level >= ARRAYSIZE(DifficultyMasks) || !ReadMotion(enemy, frames) ||
+            !CalculateTiming(frames, DifficultyMasks[level], EffectiveMinimumFrames(), timing, &offset) ||
+            std::abs(offset) > settings.missFrames)
+            return;
 
-        const auto* node = FindTargetNode(enemy);
-        const auto round = node ? TrackEnemyInput(node, frames) : ++nextRound;
-        // Keep the sampled frame and position across both native calls.
         selectedInput = {ActorAnchor(enemy), timing, GetTickCount64() + settings.inputHoldMs,
-                         round, 0, RingStyle::IssenRejected};
+            TrackEnemyInput(node, frames), static_cast<std::int8_t>(offset), RingStyle::Unconfirmed};
     }
 
-    void FinishSelectedInput(int result)
+    void RecordSelectedOutcome(bool accepted)
     {
-        if (!result && selectedInput.round)
-            StoreFrozenCue(selectedInput);
+        if (selectedInput.round)
+        {
+            if (accepted ? settings.direct : settings.directRejected)
+            {
+                selectedInput.style = accepted ? RingStyle::Issen : RingStyle::BindingFailed;
+                StoreFrozenCue(selectedInput);
+            }
+            pendingDirectPress = {};
+        }
         selectedInput = {};
     }
 
     int __fastcall BindTargetWithCue(BYTE* player, const BYTE* enemy, int hitRegion)
     {
         selectedInput = {};
-        if (settings.directRejected && player == GetActivePlayer() && enemy)
+        if (player == GetActivePlayer() && enemy)
             CaptureSelectedInput(enemy);
 
         using Bind = int (__fastcall *)(BYTE*, const BYTE*, int);
         const int result = reinterpret_cast<Bind>(At(NativeBindTarget))(player, enemy, hitRegion);
         if (!result)
-            FinishSelectedInput(result);
+            RecordSelectedOutcome(false);
         return result;
     }
 
@@ -1061,8 +1212,6 @@ namespace
     constexpr unsigned ChainWidth = 0x44dc;
     constexpr unsigned ChainRemaining = 0x44de;
     constexpr unsigned ChainDelay = 0x44e2;
-    constexpr unsigned PressedCommands = 0x4454;
-    constexpr DWORD AttackPressed = 0x2000;
     constexpr ULONGLONG ChainIdleTimeoutMs = 500;
 
     struct ChainCue
@@ -1219,21 +1368,12 @@ namespace
     {
         using Commit = int (__thiscall *)(BYTE*);
         const int result = reinterpret_cast<Commit>(At(IssenCommit))(player);
-        FinishSelectedInput(result);
-        if (!result || player != GetActivePlayer() || !settings.direct)
-            return result;
-
-        // The preceding native call stored the selected victim at +2254.
-        const auto* enemy = Field<const BYTE*>(player, 0x2254);
-        const unsigned level = *At(Difficulty);
-        MotionFrames frames{};
-        RingTiming timing{};
-        if (!enemy || level >= ARRAYSIZE(DifficultyMasks) || !ReadMotion(enemy, frames) ||
-            !CalculateTiming(frames, DifficultyMasks[level], EffectiveMinimumFrames(), timing) || !timing.open)
-            return result;
-
-        if (const auto* node = FindTargetNode(enemy))
-            FreezeEnemyCue(node, frames, timing, 0);
+        if (result && player == GetActivePlayer() && !selectedInput.round)
+        {
+            if (const auto* enemy = Field<const BYTE*>(player, 0x2254))
+                CaptureSelectedInput(enemy);
+        }
+        RecordSelectedOutcome(result != 0);
         return result;
     }
 
@@ -1305,6 +1445,7 @@ namespace
         {
             frozenCues.clear();
             selectedInput = {};
+            pendingDirectPress = {};
             enemyRounds.clear();
             chainCue = {};
             return;
@@ -1315,6 +1456,8 @@ namespace
         if (level >= ARRAYSIZE(DifficultyMasks) || FAILED(device->GetViewport(&viewport)))
             return;
 
+        if (pendingDirectPress.followingTick)
+            PublishDirectPress();
         const auto minimum = settings.direct ? EffectiveMinimumFrames() : 0;
         const auto* target = settings.direct ? GetIssenTarget(player) : nullptr;
         const EnemyNode* targetNode = nullptr;
@@ -1412,7 +1555,6 @@ extern "C" __declspec(dllexport) void InitializeASI()
     if (std::memcmp(site, OriginalEndScene, sizeof(OriginalEndScene)) ||
         std::memcmp(At(IssenSelector), SelectorThunk, sizeof(SelectorThunk)) ||
         std::memcmp(At(WorldToScreen), ProjectionThunk, sizeof(ProjectionThunk)) ||
-        std::memcmp(At(InputSelectCallSite), OriginalInputSelectCall, sizeof(OriginalInputSelectCall)) ||
         std::memcmp(At(CommitCallSite), OriginalCommitCall, sizeof(OriginalCommitCall)) ||
         std::memcmp(At(IssenCommit), CommitThunk, sizeof(CommitThunk)))
         return;
@@ -1431,14 +1573,25 @@ extern "C" __declspec(dllexport) void InitializeASI()
     const auto renderCall = MakeCall(site + 1, reinterpret_cast<std::uintptr_t>(&EndSceneWithCue));
     std::memcpy(replacement + 1, renderCall.data(), renderCall.size());
 
-    BYTE* inputSite = At(InputSelectCallSite);
+    BYTE* inputSite = At(PlayerInputSampleSite);
+    const bool inputSupported = (settings.direct || settings.directMiss || settings.directRejected) &&
+        !std::memcmp(inputSite, OriginalPlayerInputSample, sizeof(OriginalPlayerInputSample)) &&
+        !std::memcmp(At(ActorDistance), ActorDistanceThunk, sizeof(ActorDistanceThunk));
+    BYTE* selectorSite = At(InputSelectCallSite);
+    observesInputSelection = inputSupported &&
+        !std::memcmp(selectorSite, OriginalInputSelectCall, sizeof(OriginalInputSelectCall));
+    canProbeCommonEvaluator =
+        !std::memcmp(At(CommonIssenEvaluator), CommonIssenThunk, sizeof(CommonIssenThunk)) &&
+        !std::memcmp(At(CommonIssenEvaluatorBody), CommonIssenEntry, sizeof(CommonIssenEntry));
+
     BYTE* commitSite = At(CommitCallSite);
     BYTE* bindSite = At(BindTargetCallSite);
-    const bool bindSupported = settings.directRejected &&
+    const bool bindSupported =
         !std::memcmp(bindSite, OriginalBindTargetCall, sizeof(OriginalBindTargetCall)) &&
         !std::memcmp(At(NativeBindTarget), BindTargetThunk, sizeof(BindTargetThunk));
     const auto bindCall = MakeCall(bindSite, reinterpret_cast<std::uintptr_t>(&BindTargetWithCue));
-    const auto inputCall = MakeCall(inputSite, reinterpret_cast<std::uintptr_t>(&SelectFromInput));
+    const auto inputCall = MakeCall(inputSite, reinterpret_cast<std::uintptr_t>(&SamplePlayerInputWithCue));
+    const auto selectorCall = MakeCall(selectorSite, reinterpret_cast<std::uintptr_t>(&SelectFromInput));
     const auto commitCall = MakeCall(commitSite, reinterpret_cast<std::uintptr_t>(&CommitWithCue));
     BYTE* chainSetupSite = At(ChainSetupThunk);
     BYTE* playerTimerSite = At(PlayerTimerCallSite);
@@ -1453,12 +1606,15 @@ extern "C" __declspec(dllexport) void InitializeASI()
         !std::memcmp(playerTimerSite, OriginalPlayerTimerCall, sizeof(OriginalPlayerTimerCall)) &&
         !std::memcmp(chainInputSite, OriginalChainInputCall, sizeof(OriginalChainInputCall));
 
-    Patch patches[7] = {
+    Patch patches[8] = {
         {site, replacement, sizeof(replacement), 0},
-        {inputSite, inputCall.data(), inputCall.size(), 0},
         {commitSite, commitCall.data(), commitCall.size(), 0},
     };
-    std::size_t patchCount = 3;
+    std::size_t patchCount = 2;
+    if (inputSupported)
+        patches[patchCount++] = {inputSite, inputCall.data(), inputCall.size(), 0};
+    if (observesInputSelection)
+        patches[patchCount++] = {selectorSite, selectorCall.data(), selectorCall.size(), 0};
     if (bindSupported)
         patches[patchCount++] = {bindSite, bindCall.data(), bindCall.size(), 0};
     if (chainSupported)
