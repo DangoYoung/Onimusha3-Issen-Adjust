@@ -52,6 +52,11 @@ namespace
     constexpr BYTE OriginalChainInputCall[] = {0xe8, 0xea, 0xdf, 0xff, 0xff};
     constexpr std::uintptr_t NativeChainInput = 0x008191f0;
 
+    constexpr std::uintptr_t OuijaUpdateCallSite = 0x006801d0;
+    constexpr BYTE OriginalOuijaUpdateCall[] = {0xe8, 0x3b, 0xf3, 0xff, 0xff};
+    constexpr std::uintptr_t NativeOuijaUpdate = 0x0067f510;
+    constexpr std::uintptr_t OuijaIssenEvaluator = 0x0067d9e0;
+
     constexpr std::uintptr_t Player = 0x03caad40;
     constexpr std::uintptr_t EnemyListHead = 0x04239810;
     constexpr std::uintptr_t Difficulty = 0x03cb47c4;
@@ -887,6 +892,7 @@ namespace
         unsigned round;
         std::int8_t offset;
         RingStyle style;
+        bool scripted = false;
     };
 
     struct EnemyRound
@@ -919,6 +925,177 @@ namespace
     std::vector<EnemyRound> enemyRounds;
     unsigned nextRound;
 
+    // Ouija (em0e) opens Issen from the spell update, independently of its
+    // animation-frame flags. The two spell modes use different collapse limits.
+    constexpr BYTE OuijaEnemy = 0x0e;
+    constexpr BYTE OuijaDamageSpell = 4;
+    constexpr BYTE OuijaBindSpell = 6;
+    constexpr BYTE OuijaWindup = 1;
+    constexpr BYTE OuijaContraction = 2;
+    constexpr DWORD OuijaContact = 0x04;
+
+    struct OuijaCue
+    {
+        WorldPoint anchor;
+        RingTiming timing;
+        FrameWindow observed;
+        const BYTE* enemy;
+        const BYTE* effect;
+        unsigned round;
+        unsigned tick;
+        unsigned mode;
+        unsigned phase;
+    };
+
+    std::vector<OuijaCue> ouijaCues;
+
+    OuijaCue* FindOuijaCue(const BYTE* enemy)
+    {
+        const auto entry = std::find_if(ouijaCues.begin(), ouijaCues.end(),
+            [enemy](const OuijaCue& cue) { return cue.enemy == enemy; });
+        return entry == ouijaCues.end() ? nullptr : &*entry;
+    }
+
+    FrameWindow ForecastOuijaWindow(unsigned tick, unsigned delay, BYTE mode, float radius,
+                                    float velocity, float horizontal, float vertical, bool contact)
+    {
+        const bool bind = mode == OuijaBindSpell;
+        const float deceleration = bind ? 4.2f : 3.6f;
+        const float collapseRadius = bind ? 25.0f : 0.0f;
+        const float homing = bind ? 2.6f : 3.0f;
+
+        // Forecast with the player's joint held at its current position. The
+        // spell homes horizontally, then snaps to the joint on first contact.
+        const auto home = [&](float distance, unsigned frames)
+        {
+            if (distance < 0.5f)
+                return distance;
+            const float steps = std::min(std::floor((distance - 0.5f) / homing) + 1.0f, static_cast<float>(frames));
+            return std::max(0.0f, distance - homing * steps);
+        };
+        horizontal = contact ? 0.0f : home(horizontal, delay);
+        vertical = contact ? 0.0f : vertical;
+        FrameWindow window = contact ? FrameWindow{tick, tick + 1} : FrameWindow{};
+        for (unsigned step = 1; step <= 32; ++step)
+        {
+            const unsigned frame = tick + delay + step;
+            velocity -= deceleration;
+            radius += velocity;
+            if (radius < collapseRadius)
+                break;
+
+            horizontal = home(horizontal, 1);
+            const float distance = std::sqrt(horizontal * horizontal + vertical * vertical);
+            if (radius > distance)
+            {
+                if (!window)
+                    window.begin = frame;
+                window.end = frame + 1;
+                horizontal = vertical = 0.0f;
+            }
+            else if (window)
+                break;
+        }
+        return window;
+    }
+
+    void __fastcall UpdateOuijaCue(const BYTE* enemy)
+    {
+        if (enemy[2] != OuijaEnemy || Field<const BYTE*>(enemy, 0x228c) != At(OuijaIssenEvaluator))
+            return;
+
+        const auto* effect = Field<const BYTE*>(enemy, 0x54);
+        const auto* player = GetActivePlayer();
+        const BYTE mode = effect ? effect[0xd1] : 0;
+        const BYTE phase = effect ? effect[0xd6] : 0;
+        const bool active = player && Field<int>(enemy, 0x21e8) > 0 &&
+            (mode == OuijaDamageSpell || mode == OuijaBindSpell) &&
+            (phase == OuijaWindup || phase == OuijaContraction);
+        auto* cue = FindOuijaCue(enemy);
+        if (!cue)
+        {
+            if (!active)
+                return;
+            ouijaCues.push_back({});
+            cue = &ouijaCues.back();
+        }
+
+        if (active && (cue->effect != effect || cue->mode != mode || !cue->phase ||
+                       (phase == OuijaWindup && cue->phase != OuijaWindup)))
+        {
+            *cue = {};
+            cue->enemy = enemy;
+            cue->effect = effect;
+            cue->mode = mode;
+            cue->round = ++nextRound;
+        }
+
+        const unsigned tick = ++cue->tick;
+        cue->phase = active ? phase : 0;
+        FrameWindow window{};
+        bool open = false;
+        if (active)
+        {
+            cue->anchor = Field<WorldPoint>(effect, 0xc0);
+            const float radius = Field<float>(effect, 0xdc);
+            const float velocity = Field<float>(effect, 0xe0);
+            open = phase == OuijaContraction && (enemy[0xf0] & OuijaContact) &&
+                   (Field<DWORD>(player, 0x22f4) & 0x40000);
+            const auto* model = Field<const BYTE*>(player, 0x28);
+            const auto* joints = model ? Field<const BYTE*>(model, 0xa0) : nullptr;
+            if (joints)
+            {
+                const auto& joint = Field<WorldPoint>(joints, 0x2b0);
+                const float x = joint.x - cue->anchor.x;
+                const float z = joint.z - cue->anchor.z;
+                const float horizontal = std::sqrt(x * x + z * z);
+                const float vertical = joint.y - cue->anchor.y;
+                const unsigned delay = phase == OuijaWindup ? Field<std::uint16_t>(effect, 0xd8) : 0;
+                if (delay <= 180 && std::isfinite(radius) && std::isfinite(velocity) &&
+                    std::isfinite(horizontal) && std::isfinite(vertical))
+                    window = ForecastOuijaWindow(tick, delay, mode, radius, velocity, horizontal, vertical, open);
+            }
+        }
+
+        if (open)
+        {
+            if (cue->observed && cue->observed.end != tick)
+            {
+                cue->observed = {};
+                cue->round = ++nextRound;
+            }
+            if (!cue->observed)
+                cue->observed.begin = tick;
+            cue->observed.end = tick + 1;
+            window = {cue->observed.begin, std::max(window.end, cue->observed.end)};
+        }
+        else if (window && cue->observed)
+        {
+            // Leaving the spell and entering it again can open another run.
+            cue->observed = {};
+            cue->round = ++nextRound;
+        }
+        cue->timing = {static_cast<float>(tick), window ? window : cue->observed, open};
+    }
+
+    BYTE* nativeOuijaUpdate;
+
+    void __declspec(naked) OuijaUpdateWithCue()
+    {
+        // The original spell routine takes its owner in ESI.
+        __asm
+        {
+            call dword ptr [nativeOuijaUpdate]
+            pushfd
+            pushad
+            mov ecx, esi
+            call UpdateOuijaCue
+            popad
+            popfd
+            ret
+        }
+    }
+
     EnemyRound* FindEnemyRound(const EnemyNode* node)
     {
         const auto entry = std::find_if(enemyRounds.begin(), enemyRounds.end(),
@@ -937,19 +1114,19 @@ namespace
         round.frame = frames.current;
     }
 
-    FrozenCue* FindFrozenCue(unsigned round, FrameWindow window)
+    FrozenCue* FindFrozenCue(unsigned round, FrameWindow window = {})
     {
         const auto entry = std::find_if(frozenCues.begin(), frozenCues.end(),
             [round, window](const FrozenCue& cue)
             {
-                return cue.round == round && cue.timing.window.end == window.end;
+                return cue.round == round && (!window || cue.timing.window.end == window.end);
             });
         return entry == frozenCues.end() ? nullptr : &*entry;
     }
 
     void StoreFrozenCue(const FrozenCue& cue)
     {
-        auto* previous = FindFrozenCue(cue.round, cue.timing.window);
+        auto* previous = FindFrozenCue(cue.round, cue.scripted ? FrameWindow{} : cue.timing.window);
         if (!previous)
         {
             frozenCues.push_back(cue);
@@ -1006,6 +1183,12 @@ namespace
         pendingDirectPress = {};
     }
 
+    FrozenCue CaptureOuijaInput(const OuijaCue& spell, int offset)
+    {
+        return {spell.anchor, spell.timing, GetTickCount64() + settings.inputHoldMs,
+            spell.round, static_cast<std::int8_t>(offset), RingStyle::Unconfirmed, true};
+    }
+
     void CaptureDirectPress(const BYTE* player)
     {
         const unsigned level = *At(Difficulty);
@@ -1022,39 +1205,54 @@ namespace
         MotionFrames closestFrames{};
         RingTiming closestTiming{};
         int closestOffset = 0;
+        const OuijaCue* closestSpell = nullptr;
+        int closestPriority = -1;
         float closestDistance = std::numeric_limits<float>::infinity();
 
         for (auto* node = EnemyList(); node; node = node->next)
         {
             const auto* enemy = node->actor;
+            if (!enemy || Field<int>(enemy, 0x21e8) <= 0)
+                continue;
+
             MotionFrames frames{};
             RingTiming timing{};
             int offset = 0;
-            if (!enemy || Field<int>(enemy, 0x21e8) <= 0 || !ReadMotion(enemy, frames) ||
-                !CalculateTiming(frames, mask, minimum, timing, &offset) ||
-                std::abs(offset) > settings.missFrames)
-                continue;
+            const auto* spell = enemy[2] == OuijaEnemy ? FindOuijaCue(enemy) : nullptr;
+            if (spell && spell->timing.window)
+                offset = OffsetFromWindow(spell->tick, spell->timing.window);
+            if (!spell || !spell->timing.window || std::abs(offset) > settings.missFrames)
+            {
+                spell = nullptr;
+                if (!ReadMotion(enemy, frames) || !CalculateTiming(frames, mask, minimum, timing, &offset) ||
+                    std::abs(offset) > settings.missFrames)
+                    continue;
+            }
 
-            const float distance = distanceBetween(&playerPosition, &Field<WorldPoint>(enemy, 0x90));
-            if (!std::isfinite(distance) || (enemy != locked && distance >= closestDistance))
+            const int priority = spell && spell->timing.open ? 2 : enemy == locked ? 1 : 0;
+            const auto& position = spell ? spell->anchor : Field<WorldPoint>(enemy, 0x90);
+            const float distance = distanceBetween(&playerPosition, &position);
+            if (!std::isfinite(distance) || priority < closestPriority ||
+                (priority == closestPriority && distance >= closestDistance))
                 continue;
-
             closest = node;
             closestFrames = frames;
             closestTiming = timing;
             closestOffset = offset;
+            closestSpell = spell;
+            closestPriority = priority;
             closestDistance = distance;
-            if (enemy == locked)
-                break;
         }
         if (!closest)
             return;
 
-        const auto round = TrackEnemyInput(closest, closestFrames);
         const auto style = observesInputSelection ? RingStyle::SelectionSkipped : RingStyle::Unconfirmed;
-        pendingDirectPress = {closest->actor, closestFrames.flags, closestFrames.current,
-            {ActorAnchor(closest->actor), closestTiming, GetTickCount64() + settings.inputHoldMs,
-             round, static_cast<std::int8_t>(closestOffset), style}, false};
+        FrozenCue cue = closestSpell
+            ? CaptureOuijaInput(*closestSpell, closestOffset)
+            : FrozenCue{ActorAnchor(closest->actor), closestTiming, GetTickCount64() + settings.inputHoldMs,
+                        TrackEnemyInput(closest, closestFrames), static_cast<std::int8_t>(closestOffset), style};
+        cue.style = style;
+        pendingDirectPress = {closest->actor, closestFrames.flags, closestFrames.current, cue, false};
     }
 
     void __fastcall UpdateDirectPress(BYTE* player)
@@ -1111,6 +1309,9 @@ namespace
     RingStyle DiagnoseSelection(BYTE* player, const DirectPress& press)
     {
         const auto* enemy = press.enemy;
+        if (press.cue.scripted)
+            return press.cue.timing.open ? RingStyle::TargetFiltered : RingStyle::Unconfirmed;
+
         MotionFrames current{};
         if (!canProbeCommonEvaluator || !FindTargetNode(enemy) || !ReadMotion(enemy, current) ||
             current.flags != press.frames || current.current < press.frame)
@@ -1156,6 +1357,17 @@ namespace
 
     void CaptureSelectedInput(const BYTE* enemy)
     {
+        if (enemy[2] == OuijaEnemy)
+        {
+            const auto* spell = FindOuijaCue(enemy);
+            if (spell && spell->timing.open)
+            {
+                const auto& pending = pendingDirectPress.cue;
+                selectedInput = pendingDirectPress.enemy == enemy && pending.round == spell->round && !pending.offset
+                    ? pending : CaptureOuijaInput(*spell, 0);
+                return;
+            }
+        }
         if (pendingDirectPress.enemy == enemy)
         {
             selectedInput = pendingDirectPress.cue;
@@ -1384,6 +1596,15 @@ namespace
         if (!enemy || Field<int>(enemy, 0x21e8) <= 0)
             return;
 
+        if (const auto* spell = enemy[2] == OuijaEnemy ? FindOuijaCue(enemy) : nullptr)
+        {
+            float x, y;
+            if (settings.direct && spell->timing.window && !FindFrozenCue(spell->round) &&
+                spell->tick < spell->timing.window.end + RecoveryFrames(spell->timing.window) &&
+                ProjectAnchor(spell->anchor, viewport, x, y))
+                overlay.Draw(x, y, viewport, spell->timing, spell->timing.open);
+        }
+
         auto* round = FindEnemyRound(node);
         if (!settings.direct && !round)
             return;
@@ -1415,6 +1636,11 @@ namespace
             return unseen;
         }), enemyRounds.end());
 
+        ouijaCues.erase(std::remove_if(ouijaCues.begin(), ouijaCues.end(), [](const OuijaCue& cue)
+        {
+            return !FindTargetNode(cue.enemy);
+        }), ouijaCues.end());
+
         const ULONGLONG now = GetTickCount64();
         for (const auto& cue : frozenCues)
         {
@@ -1431,7 +1657,9 @@ namespace
         {
             return now >= cue.expires && chainCue.round != cue.round &&
                    std::none_of(enemyRounds.begin(), enemyRounds.end(),
-                       [&cue](const EnemyRound& round) { return round.id == cue.round; });
+                       [&cue](const EnemyRound& round) { return round.id == cue.round; }) &&
+                   std::none_of(ouijaCues.begin(), ouijaCues.end(),
+                       [&cue](const OuijaCue& spell) { return spell.round == cue.round; });
         }), frozenCues.end());
     }
 
@@ -1447,6 +1675,7 @@ namespace
             selectedInput = {};
             pendingDirectPress = {};
             enemyRounds.clear();
+            ouijaCues.clear();
             chainCue = {};
             return;
         }
@@ -1606,7 +1835,13 @@ extern "C" __declspec(dllexport) void InitializeASI()
         !std::memcmp(playerTimerSite, OriginalPlayerTimerCall, sizeof(OriginalPlayerTimerCall)) &&
         !std::memcmp(chainInputSite, OriginalChainInputCall, sizeof(OriginalChainInputCall));
 
-    Patch patches[8] = {
+    BYTE* ouijaSite = At(OuijaUpdateCallSite);
+    nativeOuijaUpdate = At(NativeOuijaUpdate);
+    const auto ouijaCall = MakeCall(ouijaSite, reinterpret_cast<std::uintptr_t>(&OuijaUpdateWithCue));
+    const bool ouijaSupported = (settings.direct || inputSupported || settings.directRejected) &&
+        !std::memcmp(ouijaSite, OriginalOuijaUpdateCall, sizeof(OriginalOuijaUpdateCall));
+
+    Patch patches[9] = {
         {site, replacement, sizeof(replacement), 0},
         {commitSite, commitCall.data(), commitCall.size(), 0},
     };
@@ -1623,6 +1858,8 @@ extern "C" __declspec(dllexport) void InitializeASI()
         patches[patchCount++] = {playerTimerSite, playerTimerCall.data(), playerTimerCall.size(), 0};
         patches[patchCount++] = {chainInputSite, chainInputCall.data(), chainInputCall.size(), 0};
     }
+    if (ouijaSupported)
+        patches[patchCount++] = {ouijaSite, ouijaCall.data(), ouijaCall.size(), 0};
     ApplyPatches(patches, patchCount);
 }
 
