@@ -66,6 +66,9 @@ namespace
     constexpr BYTE OriginalNuraRootContact[] = {0xc6, 0x43, 0x13, 0x01, 0x80, 0x7f, 0x04, 0x03};
     constexpr std::uintptr_t NuraIssenEvaluator = 0x006b7e40;
 
+    constexpr std::uintptr_t BazuIssenEvaluator = 0x006aaac0;
+    constexpr BYTE BazuIssenEntry[] = {0xf3, 0x0f, 0x10, 0x0d, 0xd4, 0xad, 0xca, 0x03, 0x0f, 0x57, 0xc0};
+
     constexpr std::uintptr_t Player = 0x03caad40;
     constexpr std::uintptr_t EnemyListHead = 0x04239810;
     constexpr std::uintptr_t ObjectListHead = 0x04239818;
@@ -137,6 +140,7 @@ namespace
     BYTE* gameImage;
     unsigned configuredMinimumFrames;
     bool usesIssenWindow;
+    bool canReadBazuRoll;
 
     BYTE* At(std::uintptr_t address)
     {
@@ -494,6 +498,40 @@ namespace
         timing = {frames.sample, selected, selectedOffset == 0};
         if (nearestOffset)
             *nearestOffset = selectedOffset;
+        return true;
+    }
+
+    bool IsBazuRolling(const BYTE* enemy)
+    {
+        constexpr BYTE Bazu = 0x28;
+        constexpr BYTE DoraBazu = 0x33;
+        constexpr BYTE RollingMotion = 0x25;
+        if ((enemy[2] != Bazu && enemy[2] != DoraBazu) ||
+            Field<const BYTE*>(enemy, 0x228c) != At(BazuIssenEvaluator))
+            return false;
+
+        const auto* motion = Field<const BYTE*>(enemy, 0x30);
+        return motion && motion[0xca] == RollingMotion;
+    }
+
+    bool CalculateEnemyTiming(const BYTE* enemy, const MotionFrames& frames, std::uint32_t mask,
+                              unsigned minimum, RingTiming& timing, int* nearestOffset = nullptr)
+    {
+        if (!canReadBazuRoll || !IsBazuRolling(enemy))
+            return CalculateTiming(frames, mask, minimum, timing, nearestOffset);
+
+        using Evaluate = BYTE (__thiscall *)(const BYTE*);
+        const auto evaluate = reinterpret_cast<Evaluate>(At(BazuIssenEvaluator));
+        // Only results 0 and 1 come from the rolling branch. The common
+        // evaluator it falls back to returns FE or FF, including Orange Haori.
+        if (!enemy[0xef] || !(enemy[0x0a] & 4) || evaluate(enemy) > 1)
+            return false;
+
+        // The opportunity follows distance and heading each tick, so there
+        // is no animation interval to use for a countdown or a frame offset.
+        timing = {0.0f, {}, true};
+        if (nearestOffset)
+            *nearestOffset = 0;
         return true;
     }
 
@@ -1115,7 +1153,9 @@ namespace
 
     void ObserveEnemyRound(EnemyRound& round, const EnemyNode* node, const MotionFrames& frames)
     {
-        if (round.actor != node->actor || round.frames != frames.flags || frames.current < round.frame)
+        // The short rolling animation loops during a single attack.
+        const bool restarted = frames.current < round.frame && !IsBazuRolling(node->actor);
+        if (round.actor != node->actor || round.frames != frames.flags || restarted)
         {
             round.actor = node->actor;
             round.frames = frames.flags;
@@ -1431,11 +1471,12 @@ namespace
                 scripted = CaptureNuraInput(enemy, player);
 
             if (!scripted.round &&
-                (!ReadMotion(enemy, frames) || !CalculateTiming(frames, mask, minimum, timing, &offset) ||
+                (!ReadMotion(enemy, frames) || !CalculateEnemyTiming(enemy, frames, mask, minimum, timing, &offset) ||
                  std::abs(offset) > settings.missFrames))
                 continue;
 
-            const int priority = scripted.round && scripted.timing.open ? 2 : enemy == locked ? 1 : 0;
+            const bool scriptedOpen = scripted.round ? scripted.timing.open : !timing.window;
+            const int priority = scriptedOpen ? 2 : enemy == locked ? 1 : 0;
             const auto& position = scripted.round ? scripted.anchor : Field<WorldPoint>(enemy, 0x90);
             const float distance = distanceBetween(&playerPosition, &position);
             if (!std::isfinite(distance) || priority < closestPriority ||
@@ -1456,7 +1497,8 @@ namespace
         FrozenCue cue = closestScripted.round
             ? closestScripted
             : FrozenCue{ActorAnchor(closest->actor), closestTiming, GetTickCount64() + settings.inputHoldMs,
-                        TrackEnemyInput(closest, closestFrames), static_cast<std::int8_t>(closestOffset), style};
+                        TrackEnemyInput(closest, closestFrames), static_cast<std::int8_t>(closestOffset),
+                        style, !closestTiming.window};
         cue.style = style;
         pendingDirectPress = {closest->actor, closestFrames.flags, closestFrames.current, cue, false};
     }
@@ -1594,12 +1636,12 @@ namespace
         RingTiming timing{};
         int offset = 0;
         if (!node || level >= ARRAYSIZE(DifficultyMasks) || !ReadMotion(enemy, frames) ||
-            !CalculateTiming(frames, DifficultyMasks[level], EffectiveMinimumFrames(), timing, &offset) ||
+            !CalculateEnemyTiming(enemy, frames, DifficultyMasks[level], EffectiveMinimumFrames(), timing, &offset) ||
             std::abs(offset) > settings.missFrames)
             return;
 
         selectedInput = {ActorAnchor(enemy), timing, GetTickCount64() + settings.inputHoldMs,
-            TrackEnemyInput(node, frames), static_cast<std::int8_t>(offset), RingStyle::Unconfirmed};
+            TrackEnemyInput(node, frames), static_cast<std::int8_t>(offset), RingStyle::Unconfirmed, !timing.window};
     }
 
     void RecordSelectedOutcome(bool accepted)
@@ -1855,13 +1897,14 @@ namespace
         }
 
         RingTiming timing{};
-        if (!settings.direct || !hasMotion || !enemy[0xef] || !(enemy[0x0a] & 4) || !CalculateTiming(frames, DifficultyMasks[difficulty], minimum, timing) ||
+        if (!settings.direct || !hasMotion || !enemy[0xef] || !(enemy[0x0a] & 4) ||
+            !CalculateEnemyTiming(enemy, frames, DifficultyMasks[difficulty], minimum, timing) ||
             (round && FindFrozenCue(round->id, timing.window)))
             return;
 
         float x, y;
         if (ProjectAnchor(ActorAnchor(enemy), viewport, x, y))
-            overlay.Draw(x, y, viewport, timing, selected && timing.open);
+            overlay.Draw(x, y, viewport, timing, timing.open && (selected || !timing.window));
     }
 
     void DrawFrozenCues(Overlay& overlay, const D3DVIEWPORT9& viewport)
@@ -2058,6 +2101,7 @@ extern "C" __declspec(dllexport) void InitializeASI()
     canProbeCommonEvaluator =
         !std::memcmp(At(CommonIssenEvaluator), CommonIssenThunk, sizeof(CommonIssenThunk)) &&
         !std::memcmp(At(CommonIssenEvaluatorBody), CommonIssenEntry, sizeof(CommonIssenEntry));
+    canReadBazuRoll = !std::memcmp(At(BazuIssenEvaluator), BazuIssenEntry, sizeof(BazuIssenEntry));
 
     BYTE* commitSite = At(CommitCallSite);
     BYTE* bindSite = At(BindTargetCallSite);
