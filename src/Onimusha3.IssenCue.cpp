@@ -57,8 +57,18 @@ namespace
     constexpr std::uintptr_t NativeOuijaUpdate = 0x0067f510;
     constexpr std::uintptr_t OuijaIssenEvaluator = 0x0067d9e0;
 
+    constexpr std::uintptr_t GyaranHitSite = 0x006852d1;
+    constexpr BYTE OriginalGyaranHit[] = {
+        0x83, 0xa6, 0x54, 0x01, 0x00, 0x00, 0xfe, 0xc7, 0x86, 0xe8, 0x21, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    };
+    constexpr std::uintptr_t GyaranSpinDurations = 0x00acfedc;
+    constexpr std::uintptr_t NuraRootContactSite = 0x00754a62;
+    constexpr BYTE OriginalNuraRootContact[] = {0xc6, 0x43, 0x13, 0x01, 0x80, 0x7f, 0x04, 0x03};
+    constexpr std::uintptr_t NuraIssenEvaluator = 0x006b7e40;
+
     constexpr std::uintptr_t Player = 0x03caad40;
     constexpr std::uintptr_t EnemyListHead = 0x04239810;
+    constexpr std::uintptr_t ObjectListHead = 0x04239818;
     constexpr std::uintptr_t Difficulty = 0x03cb47c4;
     constexpr std::uintptr_t IssenWindowSite = 0x00818e89;
     constexpr std::uintptr_t ActorDistance = 0x0040a5f6;
@@ -1150,6 +1160,197 @@ namespace
         StoreFrozenCue({anchor, timing, expires, round, static_cast<std::int8_t>(offset), style});
     }
 
+    constexpr BYTE GyaranEnemy = 0x11;
+    constexpr BYTE NuraEnemy = 0x34;
+    constexpr BYTE NuraRoot = 0xf7;
+
+    bool ReadGyaranTiming(const BYTE* enemy, unsigned difficulty, RingTiming& timing)
+    {
+        if (enemy[2] != GyaranEnemy || enemy[8] != 1 || enemy[4] != 5 || enemy[5] != 0 ||
+            (enemy[6] != 1 && enemy[6] != 2))
+            return false;
+
+        const auto* state = Field<const BYTE*>(enemy, 0x54);
+        if (!state || !(state[0] & 8))
+            return false;
+
+        // The escape controller resets the timer between the two spinning
+        // phases. Its first phase has a difficulty-specific limit.
+        const unsigned acceleration = *reinterpret_cast<const std::uint16_t*>(
+            At(GyaranSpinDurations) + sizeof(std::uint16_t) * difficulty);
+        const unsigned frame = Field<std::uint16_t>(enemy, 0xe8) + (enemy[6] == 2 ? acceleration : 0);
+        const FrameWindow window{1, acceleration + 120};
+        if (frame < window.begin || frame >= window.end)
+            return false;
+        timing = {static_cast<float>(frame), window, true};
+        return true;
+    }
+
+    void __fastcall RecordGyaranHit(const BYTE* enemy)
+    {
+        RingTiming timing{};
+        const unsigned difficulty = *At(Difficulty);
+        if (difficulty < ARRAYSIZE(DifficultyMasks) && ReadGyaranTiming(enemy, difficulty, timing))
+            FreezeCue(++nextRound, ActorAnchor(enemy), timing, 0, RingStyle::Issen);
+    }
+
+    void __declspec(naked) GyaranHitWithCue()
+    {
+        // This branch has already decided to convert the hit to Issen.
+        __asm
+        {
+            pushfd
+            pushad
+            mov ecx, esi
+            call RecordGyaranHit
+            popad
+            popfd
+            and dword ptr [esi + 154h], 0fffffffeh
+            mov dword ptr [esi + 21e8h], 0ffffffffh
+            ret
+        }
+    }
+
+    struct NuraRootRound
+    {
+        const BYTE* root;
+        const BYTE* boss;
+        const std::uint32_t* frames;
+        unsigned frame;
+        unsigned contact; // One plus the frame at the native flag write.
+        unsigned id;
+        bool seen;
+    };
+
+    std::vector<NuraRootRound> nuraRootRounds;
+
+    NuraRootRound& TrackNuraRoot(const BYTE* boss, const BYTE* root, const MotionFrames& motion)
+    {
+        auto entry = std::find_if(nuraRootRounds.begin(), nuraRootRounds.end(),
+            [root](const NuraRootRound& round) { return round.root == root; });
+        if (entry == nuraRootRounds.end())
+        {
+            nuraRootRounds.push_back({root, boss, motion.flags, motion.current, 0, ++nextRound, false});
+            return nuraRootRounds.back();
+        }
+        if (entry->boss != boss || entry->frames != motion.flags || motion.current < entry->frame)
+            *entry = {root, boss, motion.flags, motion.current, 0, ++nextRound, false};
+        entry->frame = motion.current;
+        return *entry;
+    }
+
+    bool ReadNuraMotion(const BYTE* root, MotionFrames& motion)
+    {
+        if (!root || root[1] != 4 || root[2] != NuraRoot || root[8] != 1)
+            return false;
+
+        const auto* driver = Field<const BYTE*>(root, 0x30);
+        // em34.ldt contains the root's F70485 bank. These are its two
+        // animations carrying the flag the root update uses for Issen.
+        return driver && (driver[0xca] == 4 || driver[0xca] == 5) && ReadMotion(root, motion);
+    }
+
+    void __fastcall RecordNuraRootContact(const BYTE* root, const BYTE* boss)
+    {
+        MotionFrames motion{};
+        if (boss[2] == NuraEnemy && Field<const BYTE*>(boss, 0x228c) == At(NuraIssenEvaluator) &&
+            ReadNuraMotion(root, motion))
+            TrackNuraRoot(boss, root, motion).contact = motion.current + 1;
+    }
+
+    void __declspec(naked) NuraRootContactWithCue()
+    {
+        // Record which root set the shared flag before its animation advances.
+        __asm
+        {
+            pushad
+            mov ecx, esi
+            mov edx, edi
+            call RecordNuraRootContact
+            popad
+            mov byte ptr [ebx + 13h], 1
+            cmp byte ptr [edi + 4], 3
+            ret
+        }
+    }
+
+    bool IsNuraBoss(const BYTE* enemy)
+    {
+        return enemy[2] == NuraEnemy && Field<const BYTE*>(enemy, 0x228c) == At(NuraIssenEvaluator);
+    }
+
+    const EnemyNode* ObjectList()
+    {
+        // The spawned roots are type-4 objects. Each stores its owning boss
+        // in +0x60, independently of the boss's generic child slots.
+        return *reinterpret_cast<const EnemyNode* const*>(At(ObjectListHead));
+    }
+
+    struct NuraCue
+    {
+        RingTiming timing;
+        unsigned round;
+        int offset;
+    };
+
+    bool ReadNuraCue(const BYTE* boss, const BYTE* root, const BYTE* player, bool drawing, NuraCue& cue)
+    {
+        MotionFrames frames{};
+        if (!ReadNuraMotion(root, frames) || Field<const BYTE*>(root, 0x60) != boss)
+            return false;
+
+        const auto& body = Field<WorldPoint>(boss, 0x90);
+        const auto& origin = Field<WorldPoint>(root, 0x90);
+        const float x = origin.x - body.x;
+        const float z = origin.z - body.z;
+        if (!(x * x + z * z < 300.0f * 300.0f) ||
+            !CalculateTiming(frames, 0x80, 0, cue.timing, &cue.offset))
+            return false;
+
+        auto& round = TrackNuraRoot(boss, root, frames);
+        if (drawing)
+            round.seen = true;
+        cue.round = round.id;
+
+        const auto* state = Field<const BYTE*>(boss, 0x54);
+        const auto& position = Field<WorldPoint>(player, 0x90);
+        const float dx = position.x - body.x;
+        const float dy = position.y - body.y;
+        const float dz = position.z - body.z;
+        cue.timing.open = state && state[0x13] && boss[5] != 0x0d && player[2] <= 3 &&
+            dx * dx + dy * dy + dz * dz <= 450.0f * 450.0f && round.contact &&
+            (frames.current == round.contact - 1 || frames.current == round.contact);
+        if (cue.timing.open)
+        {
+            // The root may have advanced past the last marked frame after
+            // setting the boss's flag, which the next player update can use.
+            cue.timing.frame = std::clamp(cue.timing.frame, static_cast<float>(cue.timing.window.begin),
+                                           static_cast<float>(cue.timing.window.end - 1));
+            cue.offset = 0;
+        }
+        return true;
+    }
+
+    FrozenCue CaptureNuraInput(const BYTE* boss, const BYTE* player)
+    {
+        FrozenCue result{};
+        int best = settings.missFrames + 1;
+        for (auto* node = ObjectList(); node; node = node->next)
+        {
+            const auto* root = node->actor;
+            NuraCue cue{};
+            if (!ReadNuraCue(boss, root, player, false, cue))
+                continue;
+            const int distance = cue.timing.open ? -1 : std::abs(cue.offset);
+            if (distance >= best)
+                continue;
+            best = distance;
+            result = {ActorAnchor(root), cue.timing, GetTickCount64() + settings.inputHoldMs,
+                      cue.round, static_cast<std::int8_t>(cue.offset), RingStyle::Unconfirmed, true};
+        }
+        return result;
+    }
+
     unsigned TrackEnemyInput(const EnemyNode* node, const MotionFrames& frames)
     {
         auto* round = FindEnemyRound(node);
@@ -1205,7 +1406,7 @@ namespace
         MotionFrames closestFrames{};
         RingTiming closestTiming{};
         int closestOffset = 0;
-        const OuijaCue* closestSpell = nullptr;
+        FrozenCue closestScripted{};
         int closestPriority = -1;
         float closestDistance = std::numeric_limits<float>::infinity();
 
@@ -1218,19 +1419,24 @@ namespace
             MotionFrames frames{};
             RingTiming timing{};
             int offset = 0;
+            FrozenCue scripted{};
             const auto* spell = enemy[2] == OuijaEnemy ? FindOuijaCue(enemy) : nullptr;
             if (spell && spell->timing.window)
-                offset = OffsetFromWindow(spell->tick, spell->timing.window);
-            if (!spell || !spell->timing.window || std::abs(offset) > settings.missFrames)
             {
-                spell = nullptr;
-                if (!ReadMotion(enemy, frames) || !CalculateTiming(frames, mask, minimum, timing, &offset) ||
-                    std::abs(offset) > settings.missFrames)
-                    continue;
+                offset = OffsetFromWindow(spell->tick, spell->timing.window);
+                if (std::abs(offset) <= settings.missFrames)
+                    scripted = CaptureOuijaInput(*spell, offset);
             }
+            else if (IsNuraBoss(enemy))
+                scripted = CaptureNuraInput(enemy, player);
 
-            const int priority = spell && spell->timing.open ? 2 : enemy == locked ? 1 : 0;
-            const auto& position = spell ? spell->anchor : Field<WorldPoint>(enemy, 0x90);
+            if (!scripted.round &&
+                (!ReadMotion(enemy, frames) || !CalculateTiming(frames, mask, minimum, timing, &offset) ||
+                 std::abs(offset) > settings.missFrames))
+                continue;
+
+            const int priority = scripted.round && scripted.timing.open ? 2 : enemy == locked ? 1 : 0;
+            const auto& position = scripted.round ? scripted.anchor : Field<WorldPoint>(enemy, 0x90);
             const float distance = distanceBetween(&playerPosition, &position);
             if (!std::isfinite(distance) || priority < closestPriority ||
                 (priority == closestPriority && distance >= closestDistance))
@@ -1239,7 +1445,7 @@ namespace
             closestFrames = frames;
             closestTiming = timing;
             closestOffset = offset;
-            closestSpell = spell;
+            closestScripted = scripted;
             closestPriority = priority;
             closestDistance = distance;
         }
@@ -1247,8 +1453,8 @@ namespace
             return;
 
         const auto style = observesInputSelection ? RingStyle::SelectionSkipped : RingStyle::Unconfirmed;
-        FrozenCue cue = closestSpell
-            ? CaptureOuijaInput(*closestSpell, closestOffset)
+        FrozenCue cue = closestScripted.round
+            ? closestScripted
             : FrozenCue{ActorAnchor(closest->actor), closestTiming, GetTickCount64() + settings.inputHoldMs,
                         TrackEnemyInput(closest, closestFrames), static_cast<std::int8_t>(closestOffset), style};
         cue.style = style;
@@ -1357,16 +1563,24 @@ namespace
 
     void CaptureSelectedInput(const BYTE* enemy)
     {
+        FrozenCue scripted{};
         if (enemy[2] == OuijaEnemy)
         {
             const auto* spell = FindOuijaCue(enemy);
             if (spell && spell->timing.open)
-            {
-                const auto& pending = pendingDirectPress.cue;
-                selectedInput = pendingDirectPress.enemy == enemy && pending.round == spell->round && !pending.offset
-                    ? pending : CaptureOuijaInput(*spell, 0);
-                return;
-            }
+                scripted = CaptureOuijaInput(*spell, 0);
+        }
+        else if (IsNuraBoss(enemy))
+        {
+            if (const auto* player = GetActivePlayer())
+                scripted = CaptureNuraInput(enemy, player);
+        }
+        if (scripted.round && scripted.timing.open)
+        {
+            const auto& pending = pendingDirectPress.cue;
+            selectedInput = pendingDirectPress.enemy == enemy && pending.round == scripted.round && !pending.offset
+                ? pending : scripted;
+            return;
         }
         if (pendingDirectPress.enemy == enemy)
         {
@@ -1589,12 +1803,35 @@ namespace
         return result;
     }
 
+    void DrawNuraCues(Overlay& overlay, const D3DVIEWPORT9& viewport, const BYTE* boss, const BYTE* player)
+    {
+        for (auto* node = ObjectList(); node; node = node->next)
+        {
+            const auto* root = node->actor;
+            NuraCue cue{};
+            float x, y;
+            if (ReadNuraCue(boss, root, player, true, cue) && settings.direct && !FindFrozenCue(cue.round) &&
+                ProjectAnchor(ActorAnchor(root), viewport, x, y))
+                overlay.Draw(x, y, viewport, cue.timing, cue.timing.open);
+        }
+    }
+
     void DrawEnemy(Overlay& overlay, const D3DVIEWPORT9& viewport, const EnemyNode* node,
-                   std::uint32_t mask, unsigned minimum, bool selected)
+                   const BYTE* player, unsigned difficulty, unsigned minimum, bool selected)
     {
         const auto* enemy = node->actor;
         if (!enemy || Field<int>(enemy, 0x21e8) <= 0)
             return;
+
+        RingTiming escape{};
+        if (settings.direct && ReadGyaranTiming(enemy, difficulty, escape))
+        {
+            float x, y;
+            if (ProjectAnchor(ActorAnchor(enemy), viewport, x, y))
+                overlay.Draw(x, y, viewport, escape, true);
+        }
+        if (IsNuraBoss(enemy))
+            DrawNuraCues(overlay, viewport, enemy, player);
 
         if (const auto* spell = enemy[2] == OuijaEnemy ? FindOuijaCue(enemy) : nullptr)
         {
@@ -1618,7 +1855,7 @@ namespace
         }
 
         RingTiming timing{};
-        if (!settings.direct || !hasMotion || !enemy[0xef] || !(enemy[0x0a] & 4) || !CalculateTiming(frames, mask, minimum, timing) ||
+        if (!settings.direct || !hasMotion || !enemy[0xef] || !(enemy[0x0a] & 4) || !CalculateTiming(frames, DifficultyMasks[difficulty], minimum, timing) ||
             (round && FindFrozenCue(round->id, timing.window)))
             return;
 
@@ -1641,6 +1878,13 @@ namespace
             return !FindTargetNode(cue.enemy);
         }), ouijaCues.end());
 
+        nuraRootRounds.erase(std::remove_if(nuraRootRounds.begin(), nuraRootRounds.end(), [](NuraRootRound& round)
+        {
+            const bool unseen = !round.seen;
+            round.seen = false;
+            return unseen;
+        }), nuraRootRounds.end());
+
         const ULONGLONG now = GetTickCount64();
         for (const auto& cue : frozenCues)
         {
@@ -1659,7 +1903,9 @@ namespace
                    std::none_of(enemyRounds.begin(), enemyRounds.end(),
                        [&cue](const EnemyRound& round) { return round.id == cue.round; }) &&
                    std::none_of(ouijaCues.begin(), ouijaCues.end(),
-                       [&cue](const OuijaCue& spell) { return spell.round == cue.round; });
+                       [&cue](const OuijaCue& spell) { return spell.round == cue.round; }) &&
+                   std::none_of(nuraRootRounds.begin(), nuraRootRounds.end(),
+                       [&cue](const NuraRootRound& root) { return root.id == cue.round; });
         }), frozenCues.end());
     }
 
@@ -1676,6 +1922,7 @@ namespace
             pendingDirectPress = {};
             enemyRounds.clear();
             ouijaCues.clear();
+            nuraRootRounds.clear();
             chainCue = {};
             return;
         }
@@ -1690,7 +1937,6 @@ namespace
         const auto minimum = settings.direct ? EffectiveMinimumFrames() : 0;
         const auto* target = settings.direct ? GetIssenTarget(player) : nullptr;
         const EnemyNode* targetNode = nullptr;
-        const auto mask = DifficultyMasks[level];
 
         Overlay overlay(device);
         for (auto* node = EnemyList(); node; node = node->next)
@@ -1698,10 +1944,10 @@ namespace
             if (target && node->actor == target)
                 targetNode = node;
             else
-                DrawEnemy(overlay, viewport, node, mask, minimum, false);
+                DrawEnemy(overlay, viewport, node, player, level, minimum, false);
         }
         if (targetNode)
-            DrawEnemy(overlay, viewport, targetNode, mask, minimum, true);
+            DrawEnemy(overlay, viewport, targetNode, player, level, minimum, true);
         if (settings.chain)
             DrawChainCue(overlay, viewport, player);
         DrawFrozenCues(overlay, viewport);
@@ -1841,7 +2087,18 @@ extern "C" __declspec(dllexport) void InitializeASI()
     const bool ouijaSupported = (settings.direct || inputSupported || settings.directRejected) &&
         !std::memcmp(ouijaSite, OriginalOuijaUpdateCall, sizeof(OriginalOuijaUpdateCall));
 
-    Patch patches[9] = {
+    BYTE* gyaranSite = At(GyaranHitSite);
+    BYTE* nuraSite = At(NuraRootContactSite);
+    BYTE gyaranPatch[sizeof(OriginalGyaranHit)];
+    BYTE nuraPatch[sizeof(OriginalNuraRootContact)];
+    std::memset(gyaranPatch, 0x90, sizeof(gyaranPatch));
+    std::memset(nuraPatch, 0x90, sizeof(nuraPatch));
+    const auto gyaranCall = MakeCall(gyaranSite, reinterpret_cast<std::uintptr_t>(&GyaranHitWithCue));
+    const auto nuraCall = MakeCall(nuraSite, reinterpret_cast<std::uintptr_t>(&NuraRootContactWithCue));
+    std::memcpy(gyaranPatch, gyaranCall.data(), gyaranCall.size());
+    std::memcpy(nuraPatch, nuraCall.data(), nuraCall.size());
+
+    Patch patches[11] = {
         {site, replacement, sizeof(replacement), 0},
         {commitSite, commitCall.data(), commitCall.size(), 0},
     };
@@ -1860,6 +2117,11 @@ extern "C" __declspec(dllexport) void InitializeASI()
     }
     if (ouijaSupported)
         patches[patchCount++] = {ouijaSite, ouijaCall.data(), ouijaCall.size(), 0};
+    if (settings.direct && !std::memcmp(gyaranSite, OriginalGyaranHit, sizeof(OriginalGyaranHit)))
+        patches[patchCount++] = {gyaranSite, gyaranPatch, sizeof(gyaranPatch), 0};
+    if ((settings.direct || inputSupported || settings.directRejected) &&
+        !std::memcmp(nuraSite, OriginalNuraRootContact, sizeof(OriginalNuraRootContact)))
+        patches[patchCount++] = {nuraSite, nuraPatch, sizeof(nuraPatch), 0};
     ApplyPatches(patches, patchCount);
 }
 
